@@ -4,8 +4,9 @@ FINALPACKAGE = 1
 include $(THEOS)/makefiles/common.mk
 
 TWEAK_NAME = GoodDramaAdBlock
-GoodDramaAdBlock_FILES = GoodDramaAdBlock.xm
+GoodDramaAdBlock_FILES = GoodDramaAdBlock.m
 GoodDramaAdBlock_FRAMEWORKS = Foundation UIKit
 GoodDramaAdBlock_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
+GoodDramaAdBlock_INSTALL = 0
 
-include $(THEOS_MAKE_PATH)/tweak.mk
+include $(THEOS_MAKE_PATH)/library.mk
