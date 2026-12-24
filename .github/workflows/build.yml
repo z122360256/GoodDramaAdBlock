@@ -13,7 +13,7 @@ jobs:
       - uses: Randomblock1/theos-action@v1
       - name: 云端编译 dylib
         run: make -j$(nproc) FINALPACKAGE=1
-      - name: 发布到 Release（免登录下载）
+      - name: 校验并发布到 Release（免登录下载）
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -21,6 +21,7 @@ jobs:
           DYLIB=$(find .theos -name 'GoodDramaAdBlock.dylib' | head -n 1)
           test -f "$DYLIB"
           cp "$DYLIB" GoodDramaAdBlock.dylib
+          python3 patch_dylib.py GoodDramaAdBlock.dylib
           file GoodDramaAdBlock.dylib
-          gh release create latest --title "GoodDramaAdBlock" --notes "LiveContainer 去广告插件，直接下载 GoodDramaAdBlock.dylib 导入模块即可" 2>/dev/null || true
+          gh release create latest --title "GoodDramaAdBlock" --notes "LiveContainer 去广告插件，无越狱 Substrate 路径依赖，直接下载 dylib 导入模块即可" 2>/dev/null || true
           gh release upload latest GoodDramaAdBlock.dylib --clobber
