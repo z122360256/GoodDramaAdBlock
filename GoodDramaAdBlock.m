@@ -1,20 +1,17 @@
 /*
- * GoodDramaAdBlock.m
+ * GoodDramaAdBlock.m  (v2 - diagnostics-driven)
  * 目标 App: 人人好剧剧场 1.2.1 (com.avion24.crystal.bridge9)
  * 适用环境: LiveContainer / iOS 27 (纯 ObjC Runtime，零 CydiaSubstrate 依赖)
  *
- * 全广告拦截：
- *   1) 开屏广告 (TradPlusAdSplash / KSUSplashAd / BUSplashAd / GDT Splash)
- *   2) 视频前贴片、中插、暂停、角标、播后插屏、激励视频
- *   3) 信息流 / 原生 / 横幅等所有 TradPlus 聚合广告位
- *
- * 双重机制：
- *   A. ObjC 运行时：扫描广告 SDK 类，令 isAdReady/isReady 返回 NO，
- *      loadAd/showAd/requestAd 等空转 -> App 直接进正片，无等待无黑屏。
- *   B. 网络层：替换 NSURLSessionTask.resume 与 NSURLConnection 发送方法，
- *      命中广告域名直接丢弃，作为兜底。
- *
- * 仅针对广告 SDK 类与广告域名，不触碰视频播放、登录、投屏等业务接口。
+ * 依据运行时诊断 (3163 类 / 54506 方法) 精进：
+ *   1) 严格识别广告 SDK 类，排除 App 自身混淆类 GoodDramaTheatre.*
+ *   2) 补全漏网入口：show / showInView: / showInSubView: / load /
+ *      loadBiddingAd: / refreshShow / startLoad / autoLoadWithType: 等
+ *   3) 补全 Sigmob(Wind/SMSigmob)、穿山甲(CSJ)、PodKSAdSDK、TPADX 等前缀
+ *   4) 空转 TradPlus 频控配置 setter（frequency / request_interval / countdown_time）
+ *   5) UI 层兜底：阻止广告视图 addSubview 与广告控制器 present
+ *   6) 隐藏「X分钟后播放广告」类提示文案
+ *   7) 网络层兜底：拦截 NSURLSessionTask.resume / NSURLConnection 广告域名请求
  */
 
 #import <Foundation/Foundation.h>
@@ -24,9 +21,13 @@
 #include <string.h>
 
 static NSMutableSet<NSString *> *GDHooked;
-
 static NSArray<NSString *> *GDAdDomainSuffixes;
 static NSArray<NSString *> *GDAdExactHosts;
+static BOOL GDDiagWritten = NO;
+static int GDBlockedViews = 0;
+static int GDBlockedPresent = 0;
+static int GDBlockedLabels = 0;
+static int GDBlockedNetwork = 0;
 
 static BOOL GDHostIsAd(NSString *host) {
     if (!host || host.length == 0) return NO;
@@ -43,19 +44,22 @@ static BOOL GDHostIsAd(NSString *host) {
     return NO;
 }
 
-static BOOL GDClassLooksLikeAd(const char *cname) {
-    if (!cname) return NO;
+/* 严格前缀匹配：只用 SDK 前缀开头，并显式排除 App 自身混淆类 */
+static BOOL GDIsAdClass(const char *cname) {
+    if (!cname || cname[0] == '\0') return NO;
+    if (strstr(cname, "GoodDramaTheatre") != NULL) return NO;
     static const char *prefixes[] = {
         "TradPlus", "TPSplash", "TPAd", "TPNative", "TPInterstitial", "TPReward",
         "TPBanner", "TPADX", "TPCross", "TPNewInterstitial",
-        "GDT", "KSAd", "KSU", "BUSplash", "BUAd", "BUInterstitial", "BUReward",
-        "BUNative", "BUBanner", "BaiduMobAd", "BDMobAd",
+        "GDT", "KSAd", "KSU", "KSSplash", "PodKSAdSDK",
+        "BUSplash", "BUAd", "BUInterstitial", "BUReward", "BUNative", "BUBanner", "CSJ",
+        "BaiduMobAd", "BDMobAd", "Wind", "SMSigmob",
         "SplashAd", "SplashView", "AdSplash", "InterstitialAd", "RewardedAd",
         "RewardVideoAd", "NativeAd", "BannerAd", "AdView", "AdManager", "AdLoader"
     };
     size_t count = sizeof(prefixes) / sizeof(prefixes[0]);
     for (size_t i = 0; i < count; i++) {
-        if (strstr(cname, prefixes[i]) != NULL) return YES;
+        if (strncmp(cname, prefixes[i], strlen(prefixes[i])) == 0) return YES;
     }
     return NO;
 }
@@ -64,7 +68,8 @@ static BOOL GDSelectorIsReady(const char *sel) {
     if (!sel) return NO;
     static const char *names[] = {
         "isAdReady", "isReady", "splashAdReady", "hasAd", "hasSplashAd",
-        "isSplashAdReady", "isAdLoaded", "isReadyToShow", "adReady", "isLoaded"
+        "isSplashAdReady", "isAdLoaded", "isReadyToShow", "adReady", "isLoaded",
+        "checkReady", "getReadyAdInfo"
     };
     size_t count = sizeof(names) / sizeof(names[0]);
     for (size_t i = 0; i < count; i++) {
@@ -75,18 +80,44 @@ static BOOL GDSelectorIsReady(const char *sel) {
 
 static BOOL GDSelectorIsAdAction(const char *sel) {
     if (!sel) return NO;
+    static const char *exact[] = {
+        "show", "load", "startLoad", "stopLoad", "refreshShow", "reload",
+        "openAutoLoadCallback", "loadFinsh", "loadFinish"
+    };
+    size_t ec = sizeof(exact) / sizeof(exact[0]);
+    for (size_t i = 0; i < ec; i++) {
+        if (strcmp(sel, exact[i]) == 0) return YES;
+    }
     static const char *prefixes[] = {
         "loadAd", "showAd", "requestAd", "presentAd", "displayAd",
         "playAd", "startAd", "tryShowAd", "showAdIfNeeded", "canShowAd",
-        "shouldShowAd", "needShowAd", "fetchAd", "preloadAd",
+        "shouldShowAd", "needShowAd", "fetchAd", "preloadAd", "loadBiddingAd",
         "loadSplash", "showSplash", "requestSplash", "presentSplash",
         "loadInterstitial", "showInterstitial", "loadReward", "showReward",
         "loadBanner", "showBanner", "loadNative", "showNative",
-        "showFrom", "showInWindow", "showWith", "loadWith"
+        "showFrom", "showInWindow", "showInView", "showInSubView", "showWith",
+        "loadWith", "showCNSplash", "showCNInterstitial", "showCNRewarded",
+        "showNativeSplash", "showInterstitialSplash", "autoLoadWithType",
+        "reloadAdWithType", "startLoadWith", "startLoadEvent", "loadAdWith"
     };
     size_t count = sizeof(prefixes) / sizeof(prefixes[0]);
     for (size_t i = 0; i < count; i++) {
         if (strncmp(sel, prefixes[i], strlen(prefixes[i])) == 0) return YES;
+    }
+    return NO;
+}
+
+static BOOL GDSelectorIsFrequencySetter(const char *sel) {
+    if (!sel) return NO;
+    static const char *names[] = {
+        "setFrequency:", "setFrequencyTime:", "setFrequencyLimit:", "setIsNewFrequency:",
+        "setRequest_interval:", "setRequest_interval_config:", "setCountdown_time:",
+        "setAd_auto_close_second:", "setSharedPool_request_interval:",
+        "setSharedPool_request_interval_status:", "setCustom_cache_second:"
+    };
+    size_t count = sizeof(names) / sizeof(names[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (strcmp(sel, names[i]) == 0) return YES;
     }
     return NO;
 }
@@ -107,24 +138,12 @@ static void GDNeutralizeMethod(Class cls, Method method, BOOL isMeta, const char
     } else if (ret == '@' || ret == '#') {
         stub = imp_implementationWithBlock(^id(id self) { return nil; });
     } else {
-        // 未知返回类型（结构体/浮点等）不替换，避免破坏 ABI
+        // 未知返回类型（结构体/浮点/整型等）不替换，避免破坏 ABI
         return;
     }
 
     method_setImplementation(method, stub);
     [GDHooked addObject:key];
-}
-
-static BOOL GDDiagWritten = NO;
-
-static void GDWriteDiagnostics(NSString *text) {
-    if (GDDiagWritten || text.length == 0) return;
-    GDDiagWritten = YES;
-    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    if (paths.count == 0) return;
-    NSString *p = [paths[0] stringByAppendingPathComponent:@"gdadblock_diag.txt"];
-    [text writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    NSLog(@"[GoodDramaAdBlock] diagnostics -> %@", p);
 }
 
 static void GDScanClasses(void) {
@@ -134,37 +153,24 @@ static void GDScanClasses(void) {
         Class *list = (Class *)malloc(sizeof(Class) * (size_t)count);
         if (!list) return;
         count = objc_getClassList(list, count);
-        NSMutableString *diag = [NSMutableString string];
 
         for (int i = 0; i < count; i++) {
             Class cls = list[i];
             const char *cname = class_getName(cls);
-            BOOL interesting = GDClassLooksLikeAd(cname) ||
-                strstr(cname, "VIP") || strstr(cname, "Vip") || strstr(cname, "vip") ||
-                strstr(cname, "Member") || strstr(cname, "member");
-            if (interesting) {
-                [diag appendFormat:@"CLASS: %s\n", cname];
-                unsigned int ac = 0;
-                Method *am = class_copyMethodList(cls, &ac);
-                for (unsigned int k = 0; k < ac; k++) {
-                    [diag appendFormat:@"  - %s\n", sel_getName(method_getName(am[k]))];
-                }
-                free(am);
-            }
-            if (!GDClassLooksLikeAd(cname)) continue;
+            if (!GDIsAdClass(cname)) continue;
 
             unsigned int mcount = 0;
             Method *methods = class_copyMethodList(cls, &mcount);
             for (unsigned int j = 0; j < mcount; j++) {
                 SEL sel = method_getName(methods[j]);
                 const char *sname = sel_getName(sel);
-                if (GDSelectorIsReady(sname) || GDSelectorIsAdAction(sname)) {
+                if (GDSelectorIsReady(sname) || GDSelectorIsAdAction(sname) ||
+                    GDSelectorIsFrequencySetter(sname)) {
                     GDNeutralizeMethod(cls, methods[j], NO, sname);
                 }
             }
             free(methods);
 
-            // 类方法（如 +isReady）
             Class meta = objc_getMetaClass(cname);
             if (meta) {
                 unsigned int cmcount = 0;
@@ -180,12 +186,11 @@ static void GDScanClasses(void) {
             }
         }
         free(list);
-        GDWriteDiagnostics(diag);
         NSLog(@"[GoodDramaAdBlock] scan done, total hooks: %lu", (unsigned long)GDHooked.count);
     }
 }
 
-#pragma mark - Network hooks (pure ObjC runtime, no Substrate)
+#pragma mark - Network hooks
 
 static IMP GDOrigResume = NULL;
 
@@ -195,6 +200,7 @@ static void GDHookResume(id self, SEL _cmd) {
         url = ((NSURLSessionTask *)self).currentRequest.URL;
     }
     if (url.host && GDHostIsAd(url.host)) {
+        GDBlockedNetwork++;
         NSLog(@"[GoodDramaAdBlock] network blocked: %@", url.absoluteString);
         return;
     }
@@ -210,6 +216,7 @@ static void GDHookSendAsync(id self, SEL _cmd, NSURLRequest *request,
                             void (^handler)(NSURLResponse *, NSData *, NSError *)) {
     NSString *host = request.URL.host;
     if (host && GDHostIsAd(host)) {
+        GDBlockedNetwork++;
         NSLog(@"[GoodDramaAdBlock] connection blocked: %@", request.URL.absoluteString);
         if (handler) {
             NSError *err = [NSError errorWithDomain:NSURLErrorDomain
@@ -226,17 +233,111 @@ static void GDHookSendAsync(id self, SEL _cmd, NSURLRequest *request,
     }
 }
 
-static void GDInstallNetworkHooks(void) {
-    Method resumeMethod = class_getInstanceMethod([NSURLSessionTask class], @selector(resume));
-    if (resumeMethod) {
-        GDOrigResume = method_setImplementation(resumeMethod, (IMP)GDHookResume);
-    }
+#pragma mark - UI fallback hooks
 
-    Method asyncMethod = class_getClassMethod([NSURLConnection class],
-                                              @selector(sendAsynchronousRequest:queue:completionHandler:));
-    if (asyncMethod) {
-        GDOrigSendAsync = method_setImplementation(asyncMethod, (IMP)GDHookSendAsync);
+static IMP GDOrigAddSubview = NULL;
+
+static void GDHookAddSubview(id self, SEL _cmd, UIView *view) {
+    if (view) {
+        const char *cn = class_getName([view class]);
+        if (GDIsAdClass(cn)) {
+            GDBlockedViews++;
+            NSLog(@"[GoodDramaAdBlock] blocked ad subview: %s", cn);
+            return;
+        }
     }
+    if (GDOrigAddSubview) {
+        ((void (*)(id, SEL, UIView *))GDOrigAddSubview)(self, _cmd, view);
+    }
+}
+
+static IMP GDOrigPresent = NULL;
+
+static void GDHookPresent(id self, SEL _cmd, UIViewController *vc,
+                          BOOL animated, void (^completion)(void)) {
+    if (vc) {
+        const char *cn = class_getName([vc class]);
+        if (GDIsAdClass(cn)) {
+            GDBlockedPresent++;
+            NSLog(@"[GoodDramaAdBlock] blocked ad controller: %s", cn);
+            if (completion) completion();
+            return;
+        }
+    }
+    if (GDOrigPresent) {
+        ((void (*)(id, SEL, UIViewController *, BOOL, void (^)(void)))GDOrigPresent)
+            (self, _cmd, vc, animated, completion);
+    }
+}
+
+static BOOL GDLooksLikeAdNotice(NSString *text) {
+    if (![text isKindOfClass:[NSString class]] || text.length < 4 || text.length > 80) return NO;
+    return [text containsString:@"广告"] &&
+           ([text containsString:@"分钟后"] || [text containsString:@"秒后"] ||
+            [text containsString:@"播放广告"]);
+}
+
+static IMP GDOrigLabelSetText = NULL;
+
+static void GDHookLabelSetText(id self, SEL _cmd, NSString *text) {
+    if (GDLooksLikeAdNotice(text)) {
+        GDBlockedLabels++;
+        [(UILabel *)self setHidden:YES];
+        text = @"";
+    }
+    if (GDOrigLabelSetText) {
+        ((void (*)(id, SEL, NSString *))GDOrigLabelSetText)(self, _cmd, text);
+    }
+}
+
+static IMP GDOrigButtonSetTitle = NULL;
+
+static void GDHookButtonSetTitle(id self, SEL _cmd, NSString *title, UIControlState state) {
+    if (GDLooksLikeAdNotice(title)) {
+        GDBlockedLabels++;
+        [(UIButton *)self setHidden:YES];
+        title = @"";
+    }
+    if (GDOrigButtonSetTitle) {
+        ((void (*)(id, SEL, NSString *, UIControlState))GDOrigButtonSetTitle)
+            (self, _cmd, title, state);
+    }
+}
+
+static void GDWriteDiagnostics(void) {
+    if (GDDiagWritten) return;
+    GDDiagWritten = YES;
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (paths.count == 0) return;
+    NSString *p = [paths[0] stringByAppendingPathComponent:@"gdadblock_status.txt"];
+    NSString *s = [NSString stringWithFormat:
+        @"[GoodDramaAdBlock] v2 loaded\nhooks=%lu\nblocked_views=%d\nblocked_present=%d\nblocked_labels=%d\nblocked_network=%d\n",
+        (unsigned long)GDHooked.count, GDBlockedViews, GDBlockedPresent,
+        GDBlockedLabels, GDBlockedNetwork];
+    [s writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static void GDInstallHooks(void) {
+    Method m;
+    m = class_getInstanceMethod([NSURLSessionTask class], @selector(resume));
+    if (m) GDOrigResume = method_setImplementation(m, (IMP)GDHookResume);
+
+    m = class_getClassMethod([NSURLConnection class],
+                             @selector(sendAsynchronousRequest:queue:completionHandler:));
+    if (m) GDOrigSendAsync = method_setImplementation(m, (IMP)GDHookSendAsync);
+
+    m = class_getInstanceMethod([UIView class], @selector(addSubview:));
+    if (m) GDOrigAddSubview = method_setImplementation(m, (IMP)GDHookAddSubview);
+
+    m = class_getInstanceMethod([UIViewController class],
+                                @selector(presentViewController:animated:completion:));
+    if (m) GDOrigPresent = method_setImplementation(m, (IMP)GDHookPresent);
+
+    m = class_getInstanceMethod([UILabel class], @selector(setText:));
+    if (m) GDOrigLabelSetText = method_setImplementation(m, (IMP)GDHookLabelSetText);
+
+    m = class_getInstanceMethod([UIButton class], @selector(setTitle:forState:));
+    if (m) GDOrigButtonSetTitle = method_setImplementation(m, (IMP)GDHookButtonSetTitle);
 }
 
 __attribute__((constructor)) static void GDInit(void) {
@@ -264,7 +365,7 @@ __attribute__((constructor)) static void GDInit(void) {
             @"doubleclick.net", @"facebook.net"
         ];
 
-        GDInstallNetworkHooks();
+        GDInstallHooks();
         GDScanClasses();
 
         [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
@@ -275,8 +376,11 @@ __attribute__((constructor)) static void GDInit(void) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ GDScanClasses(); });
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ GDScanClasses(); });
+                           dispatch_get_main_queue(), ^{
+                GDScanClasses();
+                GDWriteDiagnostics();
+            });
         }];
     }
-    NSLog(@"[GoodDramaAdBlock] loaded (no-substrate)");
+    NSLog(@"[GoodDramaAdBlock] loaded v2 (no-substrate)");
 }
