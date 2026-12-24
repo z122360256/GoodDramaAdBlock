@@ -3,7 +3,7 @@ ARCHS = arm64
 FINALPACKAGE = 1
 include $(THEOS)/makefiles/common.mk
 
-TWEAK_NAME = GoodDramaAdBlock
+LIBRARY_NAME = GoodDramaAdBlock
 GoodDramaAdBlock_FILES = GoodDramaAdBlock.m
 GoodDramaAdBlock_FRAMEWORKS = Foundation UIKit
 GoodDramaAdBlock_CFLAGS = -fobjc-arc -Wno-deprecated-declarations
