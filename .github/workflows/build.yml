@@ -1,0 +1,26 @@
+name: 一键编译去广告插件
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Randomblock1/theos-action@v1
+      - name: 云端编译 dylib
+        run: make -j$(nproc) FINALPACKAGE=1
+      - name: 发布到 Release（免登录下载）
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          DYLIB=$(find .theos -name 'GoodDramaAdBlock.dylib' | head -n 1)
+          test -f "$DYLIB"
+          cp "$DYLIB" GoodDramaAdBlock.dylib
+          file GoodDramaAdBlock.dylib
+          gh release create latest --title "GoodDramaAdBlock" --notes "LiveContainer 去广告插件，直接下载 GoodDramaAdBlock.dylib 导入模块即可" 2>/dev/null || true
+          gh release upload latest GoodDramaAdBlock.dylib --clobber

@@ -1,0 +1,8 @@
+Package: com.workbuddy.gooddramaadblock
+Name: GoodDramaAdBlock
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Block splash, video, interstitial, rewarded, banner and native ads in GoodDramaTheatre 1.2.1 (LiveContainer tweak).
+Maintainer: WorkBuddy
+Author: WorkBuddy
+Section: Tweaks
